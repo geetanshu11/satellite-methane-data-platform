@@ -54,26 +54,52 @@ def export_products(con, cfg, directory, metrics):
     sectors = frames["mart_sectors"].sort_values("observations", ascending=False)
     queue = frames["mart_review_queue"].sort_values("review_order")
     locations = frames["mart_locations"].merge(frames["dim_location"], on="h3_cell", validate="one_to_one")
-    cases = build_investigations(observations, locations, frames["dim_sector"])
-    # Full source rows and day-level evidence remain inspectable outside the HTML.
-    case_dir = directory / "investigations"
-    case_dir.mkdir(exist_ok=True)
-    case_summaries = []
-    for case in cases:
-        filename = f"case_{case['rank']:02d}_{case['h3_cell']}.csv"
-        case["records"].to_csv(case_dir / filename, index=False)
-        external = {key: value for key, value in case.items() if key != "records"}
-        external["records_file"] = f"investigations/{filename}"
-        case_summaries.append(external)
-    write_json(directory / "investigations.json", case_summaries)
-    if case_summaries:
-        pd.DataFrame(
-            [{k: v for k, v in case.items() if k not in {"daily", "instruments", "sectors"}} for case in case_summaries]
-        ).to_csv(directory / "investigation_summary.csv", index=False)
-    else:
-        pd.DataFrame(columns=["rank", "h3_cell", "eligible_dates"]).to_csv(
-            directory / "investigation_summary.csv", index=False
-        )
+    cutoff = metrics["cutoff_utc"]
+    case_groups = {
+        window: build_investigations(observations, locations, frames["dim_sector"], as_of=cutoff, window_days=window)
+        for window in (30, 90, None)
+    }
+    cases = case_groups[None]
+    # Keep the historical export paths; recent windows have separate evidence files.
+    for window, group in case_groups.items():
+        suffix = f"_{window}d" if window is not None else ""
+        case_dir = directory / "investigations"
+        if window is not None:
+            case_dir = case_dir / f"{window}d"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        case_summaries = []
+        for case in group:
+            filename = f"case_{case['rank']:02d}_{case['h3_cell']}.csv"
+            case["records"].to_csv(case_dir / filename, index=False)
+            external = {key: value for key, value in case.items() if key != "records"}
+            external["records_file"] = (case_dir / filename).relative_to(directory).as_posix()
+            case_summaries.append(external)
+        write_json(directory / f"investigations{suffix}.json", case_summaries)
+        rows = [
+            {k: v for k, v in case.items() if k not in {"daily", "instruments", "sectors"}} for case in case_summaries
+        ]
+        if rows:
+            summary_frame = pd.DataFrame(rows)
+        else:
+            summary_frame = pd.DataFrame(
+                columns=[
+                    "rank",
+                    "h3_cell",
+                    "as_of_utc",
+                    "window_days",
+                    "window_eligible_dates",
+                    "eligible_dates",
+                    "last_date",
+                    "days_since_last_observation",
+                    "observations_30d",
+                    "observations_90d",
+                    "eligible_dates_30d",
+                    "eligible_dates_90d",
+                    "latest_eligible_rate_kg_hr",
+                    "records_file",
+                ]
+            )
+        summary_frame.to_csv(directory / f"investigation_summary{suffix}.csv", index=False)
     plotted = locations.sort_values(
         ["eligible_observation_days", "peak_observed_rate_kg_hr", "h3_cell"],
         ascending=[False, False, True],
@@ -167,6 +193,9 @@ def export_products(con, cfg, directory, metrics):
         "missing_rate_observations": int(observations.emission_rate_kg_hr.isna().sum()),
         "missing_uncertainty_observations": int(observations.uncertainty_kg_hr.isna().sum()),
         "investigation_cases": len(cases),
+        "investigation_cases_30d": len(case_groups[30]),
+        "investigation_cases_90d": len(case_groups[90]),
+        "investigation_as_of_utc": cutoff,
         "source": "Carbon Mapper",
         "scope": cfg.scope,
     }
@@ -194,7 +223,17 @@ def export_products(con, cfg, directory, metrics):
         "Sectors",
     ]
     table_html = view.to_html(index=False, escape=True, float_format=lambda x: f"{x:,.1f}")
-    case_html = render_investigation_html(cases)
+    case_html = "".join(
+        f"<h3>{label} ({len(case_groups[window])} cases)</h3><p>{rule}</p>"
+        f"<p><a href='investigation_summary{suffix}.csv'>Download case summary (CSV)</a> · "
+        f"<a href='investigations{suffix}.json'>Download all case dates and criteria (JSON)</a></p>"
+        + render_investigation_html(case_groups[window], window)
+        for window, label, rule, suffix in (
+            (30, "Last 30 days", "At least one eligible observation date.", "_30d"),
+            (90, "Last 90 days", "At least two distinct eligible observation dates.", "_90d"),
+            (None, "All-time history", "At least two distinct eligible observation dates across available history.", ""),
+        )
+    )
     map_src = html.escape(map_document, quote=True)
     document = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1"><title>Satellite Methane Investigation Report</title>
@@ -219,21 +258,20 @@ def export_products(con, cfg, directory, metrics):
     <div class="card">Unrated observations<div class="number">{summary["unrated_observations"]:,}</div></div></div>
     <p class="note">This is a screening tool for published satellite detections. A grid cell is not a verified facility.
     Rates describe individual observations; they are not annual emissions. No detection can also mean no suitable observation.</p>
-    <section id="investigations"><h2>Evidence-backed investigation cases (up to five)</h2>
-    <p class="muted">The report selects up to five cells with observations on at least two distinct
-    <em>eligible</em> UTC dates, ranked by eligible dates then peak reported rate.
-    Cases are at least 10 km apart to avoid selecting adjacent cells.
-    These are geographic screening leads, not verified leaking facilities. Source quality
-    ratings marked not supplied remain provisional.</p>
-    <p><a href="investigation_summary.csv">Download case summary</a> ·
-    <a href="investigations.json">Download all case dates and criteria (JSON)</a>.</p>
+    <section id="investigations"><h2>Evidence-backed investigation cases (up to five per window)</h2>
+    <p class="muted">Windows use UTC observation dates and the last committed source cutoff,
+    not the report generation time or publication dates. The cutoff day is included, up to the cutoff instant.
+    Recent rankings prioritize eligible dates within the window, then latest eligible observation and peak rate.
+    Historical ranking uses eligible dates then peak rate. Cases are at least 10 km apart within each ranking.
+    The same cell may appear in multiple windows. A missing recent detection does not establish that emissions stopped.
+    Unknown source quality remains provisional.</p>
     {case_html}</section>
-    <section><h2>World map and geographic context</h2><p class="muted">Showing {len(plotted):,} of {len(locations):,} occupied H3 cells at resolution {cfg.h3_resolution}.
+    <section><h2>Historical world map and geographic context</h2><p class="muted">Showing {len(plotted):,} of {len(locations):,} occupied H3 cells at resolution {cfg.h3_resolution}.
     Amber means detections on at least two eligible dates; teal means a single eligible date; gray has no eligible rate.
     Zoom in on a numbered cluster to inspect individual cells. The world outline comes from Natural Earth. All cells are included in the exports.</p>
     <iframe title="Satellite observation map" srcdoc="{map_src}"></iframe></section>
     <section>{chart1}<p class="muted">Changes in counts can reflect coverage, publication delays, and sensor deployment. These counts do not establish emissions trends.</p></section>
-    <section>{chart2}</section><section><h2>Review queue</h2>
+    <section>{chart2}</section><section><h2>All-time review queue</h2>
     <p>Repeated eligible detection dates come first, then the largest observed rate. Unknown quality ratings remain marked;
     questionable and bad ratings are excluded from rate-based screening. This order is a transparent triage rule.</p>
     <div class="table-scroll">{table_html}</div></section>

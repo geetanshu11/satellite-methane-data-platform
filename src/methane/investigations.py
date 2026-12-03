@@ -46,16 +46,26 @@ def build_investigations(
     *,
     limit: int = 5,
     separation_km: float = 10,
+    as_of: str | pd.Timestamp | None = None,
+    window_days: int | None = None,
 ) -> list[dict]:
     """Select transparent review candidates and their exact supporting observations.
 
-    Ranking: distinct eligible observation dates, then eligible peak rate,
-    then stable H3 cell ID. A spatial separation heuristic avoids presenting
+    Historical ranking uses distinct eligible dates, then peak rate and cell ID.
+    Recent rankings use dates within the window, latest eligible observation,
+    peak rate and cell ID. The 30-day window allows single-date leads; the
+    90-day and historical rankings require two distinct eligible dates.
+    Windows are UTC calendar days ending at the supplied data cutoff.
+    A spatial separation heuristic avoids presenting
     neighboring H3 cells as separate top-level investigations. This is NOT a
     statistical source attribution, a leak ranking, or an emissions inventory.
     """
     if limit < 0 or separation_km < 0:
         raise ValueError("limit and separation_km cannot be negative")
+    if window_days not in (None, 30, 90):
+        raise ValueError("window_days must be 30, 90 or None")
+    if window_days is not None and as_of is None:
+        raise ValueError("Recent rankings require a data cutoff")
     if limit == 0 or observations.empty or locations.empty:
         return []
     required = set(SOURCE_COLUMNS) | {"h3_cell"}
@@ -71,11 +81,34 @@ def build_investigations(
     if not needed.issubset(locations.columns):
         raise ValueError(f"Missing location columns: {sorted(needed - set(locations.columns))}")
 
-    ordered = locations.loc[locations["eligible_observation_days"] >= 2].sort_values(
-        ["eligible_observation_days", "peak_observed_rate_kg_hr", "h3_cell"],
-        ascending=[False, False, True],
-        na_position="last",
+    observations = observations.copy()
+    observations["observed_at"] = pd.to_datetime(observations["observed_at"], utc=True)
+    cutoff = pd.to_datetime(as_of, utc=True) if as_of is not None else observations["observed_at"].max()
+    observations = observations.loc[observations["observed_at"] <= cutoff]
+    eligible_all = observations.loc[
+        observations["review_eligible"].fillna(False)
+        & observations["emission_rate_kg_hr"].notna()
+        & (observations["emission_rate_kg_hr"] > 0)
+    ].copy()
+    eligible_all["date_utc"] = eligible_all["observed_at"].dt.normalize()
+    ranked = eligible_all
+    if window_days is not None:
+        start = cutoff.normalize() - pd.Timedelta(days=window_days - 1)
+        ranked = ranked.loc[ranked["observed_at"] >= start]
+    counts = ranked.groupby("h3_cell", as_index=False).agg(
+        window_eligible_dates=("date_utc", "nunique"),
+        window_latest=("observed_at", "max"),
+        window_peak=("emission_rate_kg_hr", "max"),
     )
+    minimum_dates = 1 if window_days == 30 else 2
+    ordered = locations.merge(counts, on="h3_cell", validate="one_to_one")
+    ordered = ordered.loc[ordered["window_eligible_dates"] >= minimum_dates]
+    sort_columns = ["window_eligible_dates", "window_peak", "h3_cell"]
+    ascending = [False, False, True]
+    if window_days is not None:
+        sort_columns.insert(1, "window_latest")
+        ascending.insert(1, False)
+    ordered = ordered.sort_values(sort_columns, ascending=ascending, na_position="last")
     sector_lookup = dict(zip(sectors["sector_code"], sectors["sector_name"]))
     chosen = []
     for loc in ordered.itertuples(index=False):
@@ -97,13 +130,14 @@ def build_investigations(
         ]
         eligible_dates = sorted(eligible["observed_at"].dt.strftime("%Y-%m-%d").unique())
         # Use current records as the source of truth if a mart is stale.
-        if len(eligible_dates) < 2:
+        if len(eligible_dates) < minimum_dates:
             continue
         dates = records.assign(date_utc=records["observed_at"].dt.strftime("%Y-%m-%d"))
         daily = []
         for day, rows in dates.groupby("date_utc", sort=True):
             rates = pd.to_numeric(
-                rows.loc[rows["review_eligible"].fillna(False), "emission_rate_kg_hr"], errors="coerce"
+                rows.loc[rows["review_eligible"].fillna(False) & (rows["emission_rate_kg_hr"] > 0), "emission_rate_kg_hr"],
+                errors="coerce",
             ).dropna()
             daily.append(
                 {
@@ -117,7 +151,23 @@ def build_investigations(
             )
         rates = pd.to_numeric(eligible["emission_rate_kg_hr"], errors="coerce").dropna()
         codes = sorted(records["sector_code"].dropna().astype(str).unique())
+        recent = {}
+        for days in (30, 90):
+            start = cutoff.normalize() - pd.Timedelta(days=days - 1)
+            recent[f"observations_{days}d"] = int((records["observed_at"] >= start).sum())
+            recent[f"eligible_dates_{days}d"] = int(
+                eligible.loc[eligible["observed_at"] >= start, "observed_at"].dt.normalize().nunique()
+            )
+        last_observed = records["observed_at"].max().normalize()
+        last_eligible = eligible["observed_at"].max().normalize()
         case = {
+            **recent,
+            "as_of_utc": cutoff.isoformat(),
+            "window_days": window_days,
+            "window_eligible_dates": int(loc.window_eligible_dates),
+            "days_since_last_observation": int((cutoff.normalize() - last_observed).days),
+            "days_since_last_eligible_observation": int((cutoff.normalize() - last_eligible).days),
+            "latest_eligible_rate_kg_hr": float(eligible.iloc[-1]["emission_rate_kg_hr"]),
             "rank": len(chosen) + 1,
             "h3_cell": cell,
             "latitude": round(lat, 5),
@@ -145,15 +195,14 @@ def build_investigations(
     return chosen
 
 
-def render_investigation_html(cases: list[dict]) -> str:
+def render_investigation_html(cases: list[dict], window_days: int | None = None) -> str:
     """Turn the ranked records into accessible, source-linked HTML case studies."""
     from html import escape
 
     if not cases:
         return (
-            "<p>No grid cells have eligible published observations on two "
-            "distinct UTC dates in this selected dataset. "
-            "No investigation candidates are claimed.</p>"
+            "<p>No investigation candidates meet the criteria for this window. "
+            "This does not establish that emissions have stopped.</p>"
         )
 
     cards = []
@@ -172,16 +221,25 @@ def render_investigation_html(cases: list[dict]) -> str:
         rows_html = "".join(daily_rows)
         sectors = escape(", ".join(case["sectors"]))
         instruments = escape(", ".join(case["instruments"]))
-        source = f"investigations/case_{case['rank']:02d}_{case['h3_cell']}.csv"
+        prefix = f"{window_days}d/" if window_days is not None else ""
+        source = f"investigations/{prefix}case_{case['rank']:02d}_{case['h3_cell']}.csv"
+        section_id = f"{window_days}d-" if window_days is not None else ""
         cards.append(
-            f"<article class='case' id='case-{case['rank']}'>"
+            f"<article class='case' id='case-{section_id}{case['rank']}'>"
             f"<h3>Case {case['rank']}: {case['latitude']:.3f}°, {case['longitude']:.3f}° "
             f"<small>(grid cell {escape(case['h3_cell'])})</small></h3>"
-            f"<p class='lead'><b>Why this area:</b> {case['eligible_dates']} distinct dates "
+            f"<p class='lead'><b>Why this area:</b> {case['window_eligible_dates']} eligible dates in this ranking window. "
+            f"Across its available history, {case['eligible_dates']} distinct dates "
             f"with a positive, review-eligible published rate across "
             f"{case['eligible_observations']} observations. The cell has "
             f"{case['observation_count']} total observations on "
             f"{case['observation_dates']} dates and {case['scene_count']} distinct scenes.</p>"
+            f"<p><b>Recent evidence:</b> {case['observations_30d']} observations / "
+            f"{case['eligible_dates_30d']} eligible dates in 30 days; "
+            f"{case['observations_90d']} observations / {case['eligible_dates_90d']} eligible dates in 90 days. "
+            f"Last observation: {case['last_date']} ({case['days_since_last_observation']} days before cutoff). "
+            f"Latest eligible rate: {case['latest_eligible_rate_kg_hr']:,.1f} kg/hr on "
+            f"{case['last_eligible_date']} ({case['days_since_last_eligible_observation']} days before cutoff).</p>"
             f"<p><b>When:</b> {escape(case['first_date'])} to "
             f"{escape(case['last_date'])}. <b>Instruments:</b> {instruments}. "
             f"<b>Provider-attributed sectors:</b> {sectors}.</p>"

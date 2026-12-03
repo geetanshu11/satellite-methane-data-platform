@@ -26,7 +26,7 @@ The historical load collected **21,329 published methane observations** from EMI
 **Question:** Which areas have positive-rate methane observations on multiple distinct dates,
 and what is the exact evidence supporting closer investigation?
 
-The HTML report lists up to five cases with observation dates, source scenes, instruments, provider-attributed sectors, rate range and median, missing values, and CSV exports of the underlying records. A JSON export includes all case dates.
+The original historical HTML report lists up to five cases with observation dates, source scenes, instruments, provider-attributed sectors, rate range and median, missing values, and CSV exports of the underlying records. A JSON export includes all case dates.
 
 An existing historical example is H3 cell `882cc56cbdfffff` near **37.927° N,
 53.922° E**. The source analysis reports **48 published observations on 25 UTC dates**,
@@ -34,7 +34,7 @@ including positive-rate observations on **18 distinct dates**. These observation
 one facility leaked continuously. Dates, emitted-rate values and attribution require
 case-level checking against the actual exported observation records.
 
-The case selection is reproducible and uses current warehouse facts rather than hard-coded
+The historical case selection is reproducible and uses current warehouse facts rather than hard-coded
 case IDs. The selection first sorts eligible detection dates and observed rate, then uses a
 10 km center separation heuristic so the five highlighted cases are not simply neighboring
 H3 cells. The original worldwide archive contains no changed observation versions, so
@@ -65,3 +65,7 @@ FROM fact_observations GROUP BY instrument;
 ```
 
 Data provided by Carbon Mapper, Inc. [Data terms and attribution](../DATA_NOTICE.md)
+
+## Recent observation windows
+
+The current report adds independent 30-day and 90-day investigation lists relative to the last committed source cutoff. The historical findings above are unchanged; they are not claims about current activity. Use live ingestion to obtain the latest available published observations. See the README for the ranking rules and exported evidence files.

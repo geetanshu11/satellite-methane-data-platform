@@ -124,3 +124,67 @@ def test_html_evidence_and_escaping():
     assert "&lt;img src=x onerror=alert(1)&gt;" in html
     assert "<img src=x" not in html
     assert "No investigation candidates" in render_investigation_html([])
+
+
+def test_recency_windows_and_historical_ranking():
+    data = records(
+        [
+            obs("old", "2022-01-01", "o1", 900),
+            obs("old", "2022-02-01", "o2", 900),
+            obs("old", "2022-03-01", "o3", 900),
+            obs("recent", "2026-09-04", "r1", 200),  # First day of the 90-day window.
+            obs("recent", "2026-11-03", "r2", 250),  # First day of the 30-day window.
+            obs("recent", "2026-11-03", "r3", 300),
+            obs("recent", "2026-12-01", "r4", None, valid=False),
+            obs("new", "2026-12-02", "n1", 100),
+            obs("outside", "2026-09-03", "x1", 999),
+            obs("future", "2026-12-03", "f1", 999),
+        ]
+    )
+    cells = pd.DataFrame([loc(name, index * 10, 0) for index, name in enumerate(data.h3_cell.unique())])
+    cutoff = "2026-12-02T12:00:00Z"
+    recent = build_investigations(data, cells, sectors(), as_of=cutoff, window_days=30)
+    assert [case["h3_cell"] for case in recent] == ["new", "recent"]
+    case = recent[1]
+    assert case["observations_30d"] == 3 and case["eligible_dates_30d"] == 1
+    assert case["observations_90d"] == 4 and case["eligible_dates_90d"] == 2
+    assert case["days_since_last_observation"] == 1
+    assert case["days_since_last_eligible_observation"] == 29
+    assert case["latest_eligible_rate_kg_hr"] == 300
+    assert case["last_eligible_date"] == "2026-11-03"
+    recurring = build_investigations(data, cells, sectors(), as_of=cutoff, window_days=90)
+    assert [case["h3_cell"] for case in recurring] == ["recent"]
+    history = build_investigations(data, cells, sectors(), as_of=cutoff)
+    assert [case["h3_cell"] for case in history] == ["old", "recent"]
+    assert history[0]["eligible_dates_90d"] == 0
+    assert "investigations/30d/case_01_new.csv" in render_investigation_html(recent, 30)
+
+
+def test_cutoff_instant_and_invalid_rates():
+    data = records(
+        [
+            obs("a", "2026-12-02T11:00:00Z", "before", 100),
+            obs("a", "2026-12-02T12:00:00Z", "at", 200),
+            obs("a", "2026-12-02T13:00:00Z", "after", 300),
+            obs("b", "2026-12-01T00:00:00Z", "zero", 0),
+            obs("b", "2026-12-02T00:00:00Z", "negative", -1),
+        ]
+    )
+    cells = pd.DataFrame([loc("a"), loc("b", 20, 20)])
+    cases = build_investigations(data, cells, sectors(), as_of="2026-12-02T12:00:00Z", window_days=30)
+    assert len(cases) == 1
+    assert set(cases[0]["records"].observation_id) == {"before", "at"}
+    assert cases[0]["latest_eligible_rate_kg_hr"] == 200
+    assert cases[0]["eligible_dates_30d"] == 1
+    with pytest.raises(ValueError):
+        build_investigations(data, cells, sectors(), window_days=30)
+    with pytest.raises(ValueError):
+        build_investigations(data, cells, sectors(), window_days=7)
+
+
+def test_stale_snapshot_has_no_recent_candidates():
+    data = records([obs("old", "2022-01-01", "o1"), obs("old", "2022-02-01", "o2")])
+    cells = pd.DataFrame([loc("old")])
+    for days in (30, 90):
+        assert build_investigations(data, cells, sectors(), as_of="2026-12-02", window_days=days) == []
+    assert len(build_investigations(data, cells, sectors(), as_of="2026-12-02")) == 1

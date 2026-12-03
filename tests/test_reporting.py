@@ -35,7 +35,17 @@ def test_real_archive_replay_twice_and_offline_report(tmp_path):
         evidence = pd.read_csv(output / case["records_file"])
         assert len(evidence) == case["observation_count"]
         assert evidence["observation_id"].is_unique
+    for days, minimum in ((30, 1), (90, 2)):
+        recent = json.loads((output / f"investigations_{days}d.json").read_text(encoding="utf-8"))
+        assert len(recent) == summary[f"investigation_cases_{days}d"]
+        assert (output / f"investigation_summary_{days}d.csv").is_file()
+        for case in recent:
+            assert case["window_eligible_dates"] >= minimum
+            assert case["window_eligible_dates"] == case[f"eligible_dates_{days}d"]
+            assert (output / case["records_file"]).is_file()
+            assert case["days_since_last_eligible_observation"] < days
     document = path.read_text(encoding="utf-8")
+    assert "Last 30 days" in document and "Last 90 days" in document and "All-time history" in document
     assert "Evidence-backed investigation cases" in document
     assert "Plotly.newPlot" in document and "srcdoc=" in document and "Carbon Mapper" in document
     assert '<script src="http' not in document and '<link href="http' not in document

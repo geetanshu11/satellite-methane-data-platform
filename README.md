@@ -10,7 +10,7 @@ Processed 21,329 published methane observations and identified
 2,814 geographic grid cells with eligible observations on
 multiple dates.
 
-The report lists up to five locations for further investigation.
+The report lists up to five locations in each of three windows: the last 30 days (recent detections), the last 90 days (recurring recent detections), and all-time history. The historical results below refer to the original archived dataset.
 
 For example, H3 cell 882cc56cbdfffff, near 37.927° N,
 53.922° E, recorded 48 observations across 25 distinct dates,
@@ -19,11 +19,11 @@ including 18 dates with eligible emission-rate measurements.
 This makes the area worth further investigation, but does
 not prove a continuous leak or identify a specific facility.
 
-![Investigation report](docs/images/investigation-report.png)
+![Earlier historical investigation report](docs/images/investigation-report.png)
 
 [Read the detailed findings](docs/FINDINGS.md)
 
-Each case lists the H3 cell, observation dates, scene count, instruments, sectors, reported rates and links to source records. These are locations for further investigation, not verified emitting facilities. The screenshot previews the report, which can be generated locally.
+Each case lists the H3 cell, observation dates, scene count, instruments, sectors, reported rates and links to source records. These are locations for further investigation, not verified emitting facilities. The screenshot shows the earlier historical report; generate the current report locally to see the recent windows.
 
 ## Run on Windows
 
@@ -37,7 +37,7 @@ Start-Process .\reports\report.html
 This builds one application image, replays the **complete archived dataset**, and creates the report plus CSV/Parquet exports in `reports\`.
 Open `reports\report.html` and start with the **Evidence-backed investigation cases** section.
 The corresponding evidence is available in `reports\investigations.json`,
-`reports\investigation_summary.csv`, and `reports\investigations\case_*.csv`.
+`reports\investigation_summary.csv`, and `reports\investigations\case_*.csv`. The 30- and 90-day exports use suffixes `_30d` and `_90d` and evidence subfolders `investigations/30d/` and `investigations/90d/`.
 Run it again to check that the observation and version counts stay at 21,329. No Python installation, credentials, AWS account, or paid service is needed.
 
 The setup was used on Windows 11 with 16 GB RAM and a 6 GB WSL limit. The container is capped at 3 GB and two CPUs; DuckDB uses a 1 GB session limit. Database files persist in the `methane-data` Docker volume. Building images requires internet. Historical replay, tests and the self-contained maps/charts work offline afterward.
@@ -51,7 +51,7 @@ docker compose run --rm pipeline --root /data/live --output /reports/live run
 Start-Process .\reports\live\report.html
 ```
 
-The first run collects the full selected scope. Subsequent runs request changes by source modification time. After seven days, the same command performs a full reconciliation. These are manual batch runs; Docker Desktop must be running. Live retrieval requires internet and uses the [documented public API](https://api.carbonmapper.org/api/v1/docs).
+The first run collects the full selected scope. Subsequent runs request changes by source modification time. After seven days, the same command performs a full reconciliation. These are manual batch runs; Docker Desktop must be running. Run the same command whenever you want to refresh the report. The API returns published observations, not a real-time satellite feed. Live retrieval requires internet and uses the [documented public API](https://api.carbonmapper.org/api/v1/docs).
 
 For a smaller live scope, add `--config config/regional.json` before `run`. To change dates or geography, copy `config/global.json` to `config/local.json`, edit it, and pass `--config config/local.json`. `bbox` is `[west, south, east, north]`; date endpoints are inclusive UTC midnights. Different filters get separate databases. The original notebook remains under `notebooks/legacy/`.
 
@@ -166,9 +166,15 @@ Treat each case as a **follow-up lead**, not proof of a leaking facility:
 2. Open its CSV to inspect individual UUIDs, sensor, scene, location, source-page reference and dates.
 3. Compare the evidence with independent facility inventories, imagery and the number of usable satellite observations before making an attribution.
 
-Candidate selection is deterministic: cells must have eligible observations on at least two distinct UTC dates;
-rank by number of distinct eligible dates and then by largest eligible reported rate; keep candidates
-at least 10 km apart by their cell centers to reduce redundant neighboring leads. No measured emission
+The report uses three independent rankings, each with up to five cells:
+
+- **Last 30 days:** at least one eligible observation date; rank by distinct eligible dates, most recent eligible observation, then peak eligible rate within the window.
+- **Last 90 days:** at least two eligible dates, using the same recent ranking rule.
+- **All-time:** at least two eligible dates; rank by distinct eligible dates and peak eligible rate across the available history.
+
+Ties use the H3 cell ID. Selected cells are at least 10 km apart within each ranking. Windows include the UTC calendar day of the last committed source cutoff, up to that instant, and the preceding 29 or 89 days. Historical replay therefore reproduces the original time window rather than silently moving it to today's date. For a current view, refresh the live ingestion. Each case shows recent observation counts, distinct eligible dates, the latest observation date, days since observation, and the latest eligible rate with its date. Empty windows mean no qualifying published evidence, not an absence of emissions. The map and original SQL review queue remain all-time views; `src/methane/sql/analyses.sql` includes a recent-activity query.
+
+No measured emission
 rate is extrapolated across time. Case counts are not unique facility counts, detection probabilities,
 or annual greenhouse-gas emissions. No observation-quality ratings were supplied for the archived
 21,329-row snapshot, so findings are **provisional**.
