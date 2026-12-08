@@ -10,6 +10,12 @@ A data pipeline for collecting and analyzing published satellite methane observa
 - Uses SQL and H3 for location-based analysis.
 - Generates maps and reports for 30-day, 90-day and historical observations.
 
+## Results
+
+The historical dataset contains 21,329 observations. Of the geographic grid cells analyzed, 2,814 had eligible observations on multiple dates. These locations are candidates for further investigation.
+
+![Historical investigation report](docs/images/investigation-report.png)
+
 ## Tech stack
 
 Python, SQL, DuckDB, Parquet, H3, Plotly, Folium, Docker and pytest.
